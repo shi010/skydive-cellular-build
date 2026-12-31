@@ -1,0 +1,295 @@
+# Skydive 0.30.0 (123) Personal. Local cellular recovery experiment.
+# Source and patch context: https://github.com/f1owerain/iPhone-skydive (Apache-2.0).
+# Original license and notices are included in the build artifact. No signing inputs.
+name: Build Skydive Personal
+'on':
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/personal.yml']
+permissions:
+  contents: read
+concurrency:
+  group: personal-build
+  cancel-in-progress: false
+jobs:
+  unsigned:
+    if: github.repository == 'shi010/skydive-cellular-build' && github.ref == 'refs/heads/main'
+    runs-on: xcode-27
+    timeout-minutes: 55
+    env:
+      SOURCE_REV: 19f0d41dd6ee2de3c146a6c042bf0ea49517230e
+      PATCH_SHA: 9b5266bf1da5a7cd19023f72bd570631ae8af25f84e03f2ee7161fa034072b6a
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+    steps:
+      - name: Get pinned community source
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init -q source
+          cd source
+          git fetch --depth=1 https://github.com/f1owerain/iPhone-skydive.git "$SOURCE_REV"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$SOURCE_REV"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+      - name: Apply and verify cellular patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > cellular.patch <<'END_PATCH'
+          --- a/Runtime/Sources/PhoneProbeRouting/RoutedNativeClient.swift
+          +++ b/Runtime/Sources/PhoneProbeRouting/RoutedNativeClient.swift
+          @@ -31,6 +31,8 @@
+                   var directAddresses = 0
+                   var mode: ConnectionRoute.Mode
+                   var path: VPNRouteStatus = .unavailable
+          +        // Keep the previous reflected verification result separate from direct discovery.
+          +        var priorVPNFailure: Checkpoint? = nil
+                   var verificationAttempts = 0
+                   var verificationSuccesses = 0
+                   var events: [Event] = []
+          @@ -50,6 +52,7 @@
+               // The per-device counters may outlive one browser within a reconnect.
+               // Neither the device key nor the raw addresses are part of the snapshot.
+               private struct Attempts {
+          +        var vpnFailure: Checkpoint?
+                   var total = 0
+                   var successes = 0
+                   var ipv4 = 0
+          @@ -164,6 +167,7 @@
+               func snapshot(for id: String) -> Snapshot {
+                   var result = snapshots[id] ?? Snapshot(mode: value.mode)
+                   if let count = attempts[id] {
+          +            result.priorVPNFailure = count.vpnFailure
+                       result.verificationAttempts = count.total
+                       result.verificationSuccesses = count.successes
+                       result.ipv4Attempts = count.ipv4
+          @@ -211,6 +215,13 @@
+                           case "pair_hello_timeout": value.checkpoint = .helloTimeout
+                           case "pair_hello_transport": value.checkpoint = .helloInterrupted
+                           default: break
+          +                }
+          +                if value.mode == .skyPhone {
+          +                    if result == "succeeded" {
+          +                        attempts[target]?.vpnFailure = nil
+          +                    } else if let failure, Self.transportStatus(failure) != nil {
+          +                        attempts[target]?.vpnFailure = value.checkpoint
+          +                    }
+                           }
+                           if pending { value.checkpoint = .verifying }
+                       } else if operation == "route", value.mode != .direct {
+          @@ -229,6 +240,7 @@
+                   value.events = Array(value.events.suffix(24))
+                   if let target {
+                       if attempts[target] == nil {
+          +                value.priorVPNFailure = nil
+                           value.verificationAttempts = 0
+                           value.verificationSuccesses = 0
+                           value.ipv4Attempts = 0
+          --- a/Examples/CellUseDemo/GlideReconnect.swift
+          +++ b/Examples/CellUseDemo/GlideReconnect.swift
+          @@ -246,6 +246,7 @@
+                   var renewals = 0
+                   var browserRetryAt: ContinuousClock.Instant?
+                   var browserRetryUsed = false
+          +        var cellularRetryUsed = false
+                   // Recheck a stalled path only within the retry budget. The external
+                   // controller can probe again but never starts or cycles a VPN.
+                   func renewIfSafe() async throws -> Bool {
+          @@ -361,7 +362,20 @@
+                           browserRetryAt = nil
+                           browserRetryUsed = true
+                           verifySnapshot = discoverySnapshots
+          -                // After two transient failures give direct discovery its final
+          +                // One extra fresh discovery on a confirmed cellular path, inside the
+          +                // existing deadline. No tunnel switch, no cached acceptance, no input.
+          +                if !cellularRetryUsed, routeMode == .skyPhone, onCellularWithoutWiFi,
+          +                   localConnection.usingExistingRoute, localConnection.status == .connected,
+          +                   !closing, !hasSession, !connecting, !probe.denied,
+          +                   ContinuousClock.now.advanced(by: .seconds(4)) < ordinaryDeadline {
+          +                    cellularRetryUsed = true
+          +                    browserRetryUsed = false
+          +                    verifiedAfterRestart = false
+          +                    try Task.checkCancellation()
+          +                    try await restartPhoneDiscovery(mode: .skyPhone)
+          +                    continue
+          +                }
+          +                // After transient failures give direct discovery its final
+                           // bounded attempt. Never rotate paths after identity rejection.
+                           try await restartPhoneDiscovery(mode: routeMode == .skyPhone ? .direct : nil)
+                           continue
+          --- a/Examples/CellUseDemo/ProbeModel.swift
+          +++ b/Examples/CellUseDemo/ProbeModel.swift
+          @@ -87,6 +87,12 @@
+               @ObservationIgnored private var pathMonitor: NWPathMonitor?
+               @ObservationIgnored private var pathRetry: Task<Void,Never>?
+               @ObservationIgnored private var previousPath: NWPath?
+          +    // A default VPN path may hide its underlying interface. Unknown stays on the original policy.
+          +    var onCellularWithoutWiFi: Bool {
+          +        guard let path = previousPath, path.status == .satisfied else { return false }
+          +        return path.usesInterfaceType(.cellular) && !path.usesInterfaceType(.wifi)
+          +            && !path.usesInterfaceType(.wiredEthernet)
+          +    }
+               private(set) var pathUnavailable = false
+          __BLANK_CONTEXT__
+               func selectControlRoute() async throws {
+          @@ -584,6 +590,9 @@
+                   let snapshot = await routeDiagnostics.snapshot(for: device.id.rawValue)
+                   guard !Task.isCancelled, self.routeDiagnostics === routeDiagnostics else { return }
+                   failedPhoneCheck = (stage, snapshot)
+          +        if snapshot.mode == .direct, let prior = snapshot.priorVPNFailure {
+          +            SupportTrace.log(.link, "直连前最近一次 VPN 验证错误", .warning, [:], tags: [prior])
+          +        }
+                   SupportTrace.log(.link, "本机服务检查结果", .warning, [
+                       .advertisedAddresses: snapshot.advertisedCount,
+                       .localAddresses: snapshot.localCount,
+          --- a/Examples/CellUseDemo/NetworkDiagnosticsView.swift
+          +++ b/Examples/CellUseDemo/NetworkDiagnosticsView.swift
+          @@ -140,6 +140,9 @@
+                                   LabeledContent("上次失败阶段", value: stage.rawValue)
+                               }
+                               LabeledContent(failure == nil ? "最近的原生检查" : "失败时的原生检查", value: snapshot.checkpoint.label)
+          +                    if failure != nil, snapshot.mode == .direct, let prior = snapshot.priorVPNFailure {
+          +                        LabeledContent("直连前的 VPN 验证", value: prior.label)
+          +                    }
+                               if snapshot.mode == .direct && snapshot.advertisedCount > 0 {
+                                   LabeledContent("本机地址 / 服务公布地址",
+                                       value: "\(snapshot.localCount) / \(snapshot.advertisedCount)")
+          --- a/Scripts/test-reconnect.sh
+          +++ b/Scripts/test-reconnect.sh
+          @@ -99,6 +99,8 @@
+               func connect(displayName:String) async throws { calls += 1 }
+           }
+           @MainActor final class ProbeModel {
+          +    var onCellularWithoutWiFi = false
+          +    var history: [Route] = []
+               struct Agent { var active = false }
+               var agentRun:Agent?
+               var latestFrame:Frame?
+          @@ -127,6 +129,7 @@
+               func verification(for id: String) async -> (Int, String)? { verificationResult }
+               func restartPhoneDiscovery(mode: Route? = nil) async throws {
+                   if let mode { routeMode = mode }
+          +        history.append(routeMode)
+                   restarts += 1
+                   verificationResult = nil // RouteDiagnostics.replaceDiscovery discards the previous browser's result.
+                   startDiscovery()
+          @@ -213,6 +216,38 @@
+                       precondition(f.routeMode == .skyPhone && f.localConnection.renewals == 0 && f.localConnection.calls == 0)
+                   }
+                   print("Retained verified VPN on one transient retry and stopped immediately at identity failures")
+          +        for scenario in ["lateOK", "repeat", "rejected", "failed", "wifi", "changed"] {
+          +            let f = ProbeModel()
+          +            f.onCellularWithoutWiFi = scenario != "wifi"
+          +            f.localConnection.usingExistingRoute = true
+          +            f.discoveryActive = true
+          +            f.devices[0].reachability = .unavailable
+          +            let began = ContinuousClock.now
+          +            ContinuousClock.tick = {
+          +                let t = Int(began.duration(to: ContinuousClock.now).components.seconds)
+          +                if t == 3 && scenario == "changed" { f.onCellularWithoutWiFi = false }
+          +                let ready = f.restarts >= 2
+          +                if ready { f.devices[0].reachability = .reachable }
+          +                f.verificationResult = (t, ready ? (scenario == "lateOK" ? "succeeded" : scenario == "repeat" ? "transport" : "rejected") : (t == 2 && scenario == "failed" ? "failed" : "transport"))
+          +            }
+          +            do {
+          +                try await f.waitForPhone(f.devices[0])
+          +                precondition(scenario == "lateOK" && f.readyToStream)
+          +            } catch DiscoveryIssue.verificationRejected {
+          +                precondition(["wifi", "changed", "rejected"].contains(scenario))
+          +            } catch DiscoveryIssue.verificationFailed {
+          +                precondition(["repeat", "failed"].contains(scenario))
+          +            }
+          +            ContinuousClock.tick = nil
+          +            if scenario == "failed" { precondition(f.history == [.skyPhone]) }
+          +            else if scenario == "wifi" || scenario == "changed" { precondition(f.history == [.skyPhone, .direct]) }
+          +            else if scenario == "repeat" { precondition(f.history == [.skyPhone,.skyPhone,.direct]) }
+          +            else { precondition(f.history == [.skyPhone,.skyPhone]) }
+          +            precondition(f.connects == (scenario == "lateOK" ? 1 : 0))
+          +            precondition(f.localConnection.renewals == 0 && f.localConnection.calls == 0)
+          +            precondition(began.duration(to: ContinuousClock.now) <= .seconds(10))
+          +        }
+          +        print("Cellular retry, late success, terminal failure, Wi-Fi, path change and deadline passed")
+                   let stalled = ProbeModel()
+                   stalled.discoveryActive = true
+                   stalled.devices[0].reachability = .unavailable
+          --- a/Scripts/test-direct-route.sh
+          +++ b/Scripts/test-direct-route.sh
+          @@ -100,6 +100,34 @@
+                   let afterMissing = await recorder.calls
+                   precondition(afterMissing == captured)
+                   let reflected = try ConnectionRoute(mode: .skyPhone, peer: "10.7.0.1")
+          +        // Simulate two recoverable failures through the VPN and a direct discovery with no local match.
+          +        for reason in ["pair_hello_timeout", "pair_hello_reset", "pair_verify_transport", "pair_verify"] {
+          +            let log = RouteDiagnostics(mode: .skyPhone)
+          +            let down = NativeSessionClient(capabilities:1,makePairingSession:base.makePairingSession,
+          +                makeRemoteSession:base.makeRemoteSession,
+          +                verifyRemotePairing:{ (r) async throws(NativeSessionFailure) in
+          +                    precondition(r.service.endpoint.address == Data([10,7,0,1]))
+          +                    throw NativeSessionFailure(code:reason == "pair_verify" ? "remote_pairing_connect_failed" : "pair_verify_failed",stage:reason,retryable:true)
+          +                })
+          +            for _ in 0..<2 {
+          +                let refreshed = await log.replaceDiscovery(mode:.skyPhone,continuing:true)
+          +                let proxy = RoutedNativeClient.wrap(down,route:reflected,diagnostics:log,discoveryID:refreshed,check:{_ in .tunnel})
+          +                do { try await proxy.verifyRemotePairing(request);fatalError() } catch {}
+          +            }
+          +            let earlier = await log.snapshot(for:"local-test")
+          +            let fallback = await log.replaceDiscovery(mode:.direct,continuing:true)
+          +            let localOnly = RoutedNativeClient.wrap(base,route:direct,diagnostics:log,discoveryID:fallback,local:{_,_ in false})
+          +            do {try await localOnly.verifyRemotePairing(request);fatalError()} catch {}
+          +            let last = await log.snapshot(for:"local-test")
+          +            precondition(last.checkpoint == .noLocalEndpoint && last.verificationAttempts == 2 && last.ipv4Attempts == 0 && last.ipv6Attempts == 0 && last.localCount == 0 && last.advertisedCount == 1)
+          +            print("Simulated", earlier.checkpoint, "=>",last.checkpoint, last.verificationAttempts, last.localCount, last.advertisedCount)
+          +            precondition(last.priorVPNFailure == earlier.checkpoint)
+          +            let otherDevice = await log.snapshot(for:"other")
+          +            precondition(otherDevice.priorVPNFailure == nil)
+          +            _ = await log.replaceDiscovery(mode:.direct)
+          +            let cleared = await log.snapshot(for:"local-test")
+          +            precondition(cleared.priorVPNFailure == nil)
+          +        }
+                   let next = await diagnostics.replaceDiscovery(mode: .skyPhone)
+                   do { try await trusted.verifyRemotePairing(request); fatalError("retired discovery") } catch {}
+                   let vpn = RoutedNativeClient.wrap(base, route: reflected, diagnostics: diagnostics, discoveryID: next,
+          END_PATCH
+          sed -i '' 's/^__BLANK_CONTEXT__$/ /' cellular.patch
+          echo "$PATCH_SHA  cellular.patch" | shasum -a 256 -c -
+          cd source
+          git apply --check ../cellular.patch
+          git apply ../cellular.patch
+          git diff --stat
+      - name: Install build tools and test reconnection
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v xcodegen || brew install xcodegen
+          command -v rg || brew install ripgrep
+          if ! command -v rustup >/dev/null; then
+            brew install rustup
+            export PATH="$(brew --prefix rustup)/bin:$PATH"
+            echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
+          fi
+          bash Scripts/test-reconnect.sh
+      - name: Build unsigned Personal IPA
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash Scripts/build-macos.sh personal
+          mkdir -p ../result
+          cp .build/cell-use-demo-unsigned.ipa ../result/Skydive-123-Cellular-Personal-unsigned.ipa
+          cp LICENSE NOTICE ../cellular.patch ../result/
+          cd ../result
+          unzip -tq *.ipa
+          { echo "Source $SOURCE_REV"; echo "Workflow $GITHUB_SHA"; xcodebuild -version; xcrun --sdk iphoneos --show-sdk-version; } > BUILD-INFO.txt
+          shasum -a 256 *.ipa cellular.patch > SHA256SUMS
+          cat SHA256SUMS
+      - name: Keep unsigned build for one day
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: Skydive-123-Cellular-Personal
+          path: result/
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
