@@ -1,0 +1,704 @@
+# Skydive 0.30.0 (123) Personal. Local cellular recovery experiment.
+# Source and patch context: https://github.com/f1owerain/iPhone-skydive (Apache-2.0).
+# Original license and notices are included in the build artifact. No signing inputs.
+name: Build Skydive Direct Personal
+'on':
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/direct.yml']
+permissions:
+  contents: read
+concurrency:
+  group: personal-build
+  cancel-in-progress: false
+jobs:
+  unsigned:
+    if: github.repository == 'shi010/skydive-cellular-build' && github.ref == 'refs/heads/main'
+    runs-on: xcode-27
+    timeout-minutes: 55
+    env:
+      SOURCE_REV: 19f0d41dd6ee2de3c146a6c042bf0ea49517230e
+      PATCH_SHA: 96d5acd70a12dd1ec109c2c333da71a0da710aee3e8f18adc85e5a78e97b3e83
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+    steps:
+      - name: Get pinned community source
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init -q source
+          cd source
+          git fetch --depth=1 https://github.com/f1owerain/iPhone-skydive.git "$SOURCE_REV"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$SOURCE_REV"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+      - name: Apply and verify cellular patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > cellular.patch <<'END_PATCH'
+          --- a/Runtime/Sources/PhoneProbeRouting/RoutedNativeClient.swift
+          +++ b/Runtime/Sources/PhoneProbeRouting/RoutedNativeClient.swift
+          @@ -31,6 +31,8 @@
+                   var directAddresses = 0
+                   var mode: ConnectionRoute.Mode
+                   var path: VPNRouteStatus = .unavailable
+          +        // Keep the previous reflected verification result separate from direct discovery.
+          +        var priorVPNFailure: Checkpoint? = nil
+                   var verificationAttempts = 0
+                   var verificationSuccesses = 0
+                   var events: [Event] = []
+          @@ -50,6 +52,7 @@
+               // The per-device counters may outlive one browser within a reconnect.
+               // Neither the device key nor the raw addresses are part of the snapshot.
+               private struct Attempts {
+          +        var vpnFailure: Checkpoint?
+                   var total = 0
+                   var successes = 0
+                   var ipv4 = 0
+          @@ -164,6 +167,7 @@
+               func snapshot(for id: String) -> Snapshot {
+                   var result = snapshots[id] ?? Snapshot(mode: value.mode)
+                   if let count = attempts[id] {
+          +            result.priorVPNFailure = count.vpnFailure
+                       result.verificationAttempts = count.total
+                       result.verificationSuccesses = count.successes
+                       result.ipv4Attempts = count.ipv4
+          @@ -211,6 +215,13 @@
+                           case "pair_hello_timeout": value.checkpoint = .helloTimeout
+                           case "pair_hello_transport": value.checkpoint = .helloInterrupted
+                           default: break
+          +                }
+          +                if value.mode == .skyPhone {
+          +                    if result == "succeeded" {
+          +                        attempts[target]?.vpnFailure = nil
+          +                    } else if let failure, Self.transportStatus(failure) != nil {
+          +                        attempts[target]?.vpnFailure = value.checkpoint
+          +                    }
+                           }
+                           if pending { value.checkpoint = .verifying }
+                       } else if operation == "route", value.mode != .direct {
+          @@ -229,6 +240,7 @@
+                   value.events = Array(value.events.suffix(24))
+                   if let target {
+                       if attempts[target] == nil {
+          +                value.priorVPNFailure = nil
+                           value.verificationAttempts = 0
+                           value.verificationSuccesses = 0
+                           value.ipv4Attempts = 0
+          --- a/Examples/CellUseDemo/GlideReconnect.swift
+          +++ b/Examples/CellUseDemo/GlideReconnect.swift
+          @@ -246,6 +246,7 @@
+                   var renewals = 0
+                   var browserRetryAt: ContinuousClock.Instant?
+                   var browserRetryUsed = false
+          +        var cellularRetryUsed = false
+                   // Recheck a stalled path only within the retry budget. The external
+                   // controller can probe again but never starts or cycles a VPN.
+                   func renewIfSafe() async throws -> Bool {
+          @@ -361,7 +362,20 @@
+                           browserRetryAt = nil
+                           browserRetryUsed = true
+                           verifySnapshot = discoverySnapshots
+          -                // After two transient failures give direct discovery its final
+          +                // One extra fresh discovery on a confirmed cellular path, inside the
+          +                // existing deadline. No tunnel switch, no cached acceptance, no input.
+          +                if !cellularRetryUsed, routeMode == .skyPhone, onCellularWithoutWiFi,
+          +                   localConnection.usingExistingRoute, localConnection.status == .connected,
+          +                   !closing, !hasSession, !connecting, !probe.denied,
+          +                   ContinuousClock.now.advanced(by: .seconds(4)) < ordinaryDeadline {
+          +                    cellularRetryUsed = true
+          +                    browserRetryUsed = false
+          +                    verifiedAfterRestart = false
+          +                    try Task.checkCancellation()
+          +                    try await restartPhoneDiscovery(mode: .skyPhone)
+          +                    continue
+          +                }
+          +                // After transient failures give direct discovery its final
+                           // bounded attempt. Never rotate paths after identity rejection.
+                           try await restartPhoneDiscovery(mode: routeMode == .skyPhone ? .direct : nil)
+                           continue
+          --- a/Examples/CellUseDemo/NetworkDiagnosticsView.swift
+          +++ b/Examples/CellUseDemo/NetworkDiagnosticsView.swift
+          @@ -140,6 +140,9 @@
+                                   LabeledContent("上次失败阶段", value: stage.rawValue)
+                               }
+                               LabeledContent(failure == nil ? "最近的原生检查" : "失败时的原生检查", value: snapshot.checkpoint.label)
+          +                    if failure != nil, snapshot.mode == .direct, let prior = snapshot.priorVPNFailure {
+          +                        LabeledContent("直连前的 VPN 验证", value: prior.label)
+          +                    }
+                               if snapshot.mode == .direct && snapshot.advertisedCount > 0 {
+                                   LabeledContent("本机地址 / 服务公布地址",
+                                       value: "\(snapshot.localCount) / \(snapshot.advertisedCount)")
+          --- a/Scripts/test-reconnect.sh
+          +++ b/Scripts/test-reconnect.sh
+          @@ -99,6 +99,8 @@
+               func connect(displayName:String) async throws { calls += 1 }
+           }
+           @MainActor final class ProbeModel {
+          +    var onCellularWithoutWiFi = false
+          +    var history: [Route] = []
+               struct Agent { var active = false }
+               var agentRun:Agent?
+               var latestFrame:Frame?
+          @@ -127,6 +129,7 @@
+               func verification(for id: String) async -> (Int, String)? { verificationResult }
+               func restartPhoneDiscovery(mode: Route? = nil) async throws {
+                   if let mode { routeMode = mode }
+          +        history.append(routeMode)
+                   restarts += 1
+                   verificationResult = nil // RouteDiagnostics.replaceDiscovery discards the previous browser's result.
+                   startDiscovery()
+          @@ -213,6 +216,38 @@
+                       precondition(f.routeMode == .skyPhone && f.localConnection.renewals == 0 && f.localConnection.calls == 0)
+                   }
+                   print("Retained verified VPN on one transient retry and stopped immediately at identity failures")
+          +        for scenario in ["lateOK", "repeat", "rejected", "failed", "wifi", "changed"] {
+          +            let f = ProbeModel()
+          +            f.onCellularWithoutWiFi = scenario != "wifi"
+          +            f.localConnection.usingExistingRoute = true
+          +            f.discoveryActive = true
+          +            f.devices[0].reachability = .unavailable
+          +            let began = ContinuousClock.now
+          +            ContinuousClock.tick = {
+          +                let t = Int(began.duration(to: ContinuousClock.now).components.seconds)
+          +                if t == 3 && scenario == "changed" { f.onCellularWithoutWiFi = false }
+          +                let ready = f.restarts >= 2
+          +                if ready { f.devices[0].reachability = .reachable }
+          +                f.verificationResult = (t, ready ? (scenario == "lateOK" ? "succeeded" : scenario == "repeat" ? "transport" : "rejected") : (t == 2 && scenario == "failed" ? "failed" : "transport"))
+          +            }
+          +            do {
+          +                try await f.waitForPhone(f.devices[0])
+          +                precondition(scenario == "lateOK" && f.readyToStream)
+          +            } catch DiscoveryIssue.verificationRejected {
+          +                precondition(["wifi", "changed", "rejected"].contains(scenario))
+          +            } catch DiscoveryIssue.verificationFailed {
+          +                precondition(["repeat", "failed"].contains(scenario))
+          +            }
+          +            ContinuousClock.tick = nil
+          +            if scenario == "failed" { precondition(f.history == [.skyPhone]) }
+          +            else if scenario == "wifi" || scenario == "changed" { precondition(f.history == [.skyPhone, .direct]) }
+          +            else if scenario == "repeat" { precondition(f.history == [.skyPhone,.skyPhone,.direct]) }
+          +            else { precondition(f.history == [.skyPhone,.skyPhone]) }
+          +            precondition(f.connects == (scenario == "lateOK" ? 1 : 0))
+          +            precondition(f.localConnection.renewals == 0 && f.localConnection.calls == 0)
+          +            precondition(began.duration(to: ContinuousClock.now) <= .seconds(10))
+          +        }
+          +        print("Cellular retry, late success, terminal failure, Wi-Fi, path change and deadline passed")
+                   let stalled = ProbeModel()
+                   stalled.discoveryActive = true
+                   stalled.devices[0].reachability = .unavailable
+          --- a/Scripts/test-direct-route.sh
+          +++ b/Scripts/test-direct-route.sh
+          @@ -100,6 +100,34 @@
+                   let afterMissing = await recorder.calls
+                   precondition(afterMissing == captured)
+                   let reflected = try ConnectionRoute(mode: .skyPhone, peer: "10.7.0.1")
+          +        // Simulate two recoverable failures through the VPN and a direct discovery with no local match.
+          +        for reason in ["pair_hello_timeout", "pair_hello_reset", "pair_verify_transport", "pair_verify"] {
+          +            let log = RouteDiagnostics(mode: .skyPhone)
+          +            let down = NativeSessionClient(capabilities:1,makePairingSession:base.makePairingSession,
+          +                makeRemoteSession:base.makeRemoteSession,
+          +                verifyRemotePairing:{ (r) async throws(NativeSessionFailure) in
+          +                    precondition(r.service.endpoint.address == Data([10,7,0,1]))
+          +                    throw NativeSessionFailure(code:reason == "pair_verify" ? "remote_pairing_connect_failed" : "pair_verify_failed",stage:reason,retryable:true)
+          +                })
+          +            for _ in 0..<2 {
+          +                let refreshed = await log.replaceDiscovery(mode:.skyPhone,continuing:true)
+          +                let proxy = RoutedNativeClient.wrap(down,route:reflected,diagnostics:log,discoveryID:refreshed,check:{_ in .tunnel})
+          +                do { try await proxy.verifyRemotePairing(request);fatalError() } catch {}
+          +            }
+          +            let earlier = await log.snapshot(for:"local-test")
+          +            let fallback = await log.replaceDiscovery(mode:.direct,continuing:true)
+          +            let localOnly = RoutedNativeClient.wrap(base,route:direct,diagnostics:log,discoveryID:fallback,local:{_,_ in false})
+          +            do {try await localOnly.verifyRemotePairing(request);fatalError()} catch {}
+          +            let last = await log.snapshot(for:"local-test")
+          +            precondition(last.checkpoint == .noLocalEndpoint && last.verificationAttempts == 2 && last.ipv4Attempts == 0 && last.ipv6Attempts == 0 && last.localCount == 0 && last.advertisedCount == 1)
+          +            print("Simulated", earlier.checkpoint, "=>",last.checkpoint, last.verificationAttempts, last.localCount, last.advertisedCount)
+          +            precondition(last.priorVPNFailure == earlier.checkpoint)
+          +            let otherDevice = await log.snapshot(for:"other")
+          +            precondition(otherDevice.priorVPNFailure == nil)
+          +            _ = await log.replaceDiscovery(mode:.direct)
+          +            let cleared = await log.snapshot(for:"local-test")
+          +            precondition(cleared.priorVPNFailure == nil)
+          +        }
+                   let next = await diagnostics.replaceDiscovery(mode: .skyPhone)
+                   do { try await trusted.verifyRemotePairing(request); fatalError("retired discovery") } catch {}
+                   let vpn = RoutedNativeClient.wrap(base, route: reflected, diagnostics: diagnostics, discoveryID: next,
+          --- a/Examples/CellUseDemo/ProbeModel.swift
+          +++ b/Examples/CellUseDemo/ProbeModel.swift
+          @@ -87,6 +87,12 @@
+               @ObservationIgnored private var pathMonitor: NWPathMonitor?
+               @ObservationIgnored private var pathRetry: Task<Void,Never>?
+               @ObservationIgnored private var previousPath: NWPath?
+          +    // A default VPN path may hide its underlying interface. Unknown stays on the original policy.
+          +    var onCellularWithoutWiFi: Bool {
+          +        guard let path = previousPath, path.status == .satisfied else { return false }
+          +        return path.usesInterfaceType(.cellular) && !path.usesInterfaceType(.wifi)
+          +            && !path.usesInterfaceType(.wiredEthernet)
+          +    }
+               private(set) var pathUnavailable = false
+          __BLANK_CONTEXT__
+               func selectControlRoute() async throws {
+          @@ -584,6 +590,9 @@
+                   let snapshot = await routeDiagnostics.snapshot(for: device.id.rawValue)
+                   guard !Task.isCancelled, self.routeDiagnostics === routeDiagnostics else { return }
+                   failedPhoneCheck = (stage, snapshot)
+          +        if snapshot.mode == .direct, let prior = snapshot.priorVPNFailure {
+          +            SupportTrace.log(.link, "直连前最近一次 VPN 验证错误", .warning, [:], tags: [prior])
+          +        }
+                   SupportTrace.log(.link, "本机服务检查结果", .warning, [
+                       .advertisedAddresses: snapshot.advertisedCount,
+                       .localAddresses: snapshot.localCount,
+          @@ -1751,3 +1760,33 @@
+                   return false
+               }
+           }
+          +
+          +// Modified for the optional Shadowrocket handoff. A discovery result alone
+          +// never authorizes handoff; bind it to the already authenticated live session.
+          +extension ProbeModel {
+          +    func directHandoffGuard(for id: UUID) async -> (@MainActor () -> Bool)? {
+          +        guard routeMode == .direct, let diagnostics = routeDiagnostics,
+          +              session?.id.rawValue == id, let phone = session?.device.id.rawValue,
+          +              !closing, !backgrounded, !evidence.ended else { return nil }
+          +        let generation = evidence.generation
+          +        guard let local = await diagnostics.localValidator(for: phone),
+          +              !Task.isCancelled else { return nil }
+          +        let check: @MainActor () -> Bool = { [weak self] in
+          +            guard let self else { return false }
+          +            return self.routeMode == .direct && self.routeDiagnostics === diagnostics &&
+          +                self.evidence.generation == generation && !self.evidence.ended &&
+          +                self.session?.id.rawValue == id && self.session?.device.id.rawValue == phone &&
+          +                UserDefaults.standard.string(forKey: "glide.lastPhone") == phone &&
+          +                !self.closing && !self.backgrounded && self.agentRun == nil && local()
+          +        }
+          +        guard check() else { return nil }
+          +        return check
+          +    }
+          +
+          +    var directHandoffFailure: String {
+          +        if let failed = failedPhoneCheck, failed.route.mode == .direct {
+          +            return "本机直连未成功：" + failed.route.checkpoint.label + "。请保留配对，在网络诊断中查看本机地址。"
+          +        }
+          +        return "未能建立控制连接。请在网络诊断中查看本机地址和配对验证结果。"
+          +    }
+          +}
+          --- a/Examples/CellUseDemo/GlideHome.swift
+          +++ b/Examples/CellUseDemo/GlideHome.swift
+          @@ -1,4 +1,6 @@
+           // Modified by f1owerain for iPhone-skydive. See CHANGELOG.md.
+          +// Modified for the optional cellular handoff check.
+          +import CellUseTunnel
+           import AVFAudio
+           import Combine
+           import NetworkExtension
+          @@ -1260,6 +1262,149 @@
+          __BLANK_CONTEXT__
+               @Environment(\.accessibilityReduceMotion) private var reduceMotion
+          __BLANK_CONTEXT__
+          +    // Opt-in only. No radio changes, retries of input, or automatic sharing.
+          +    @State private var guided = false
+          +    @State private var allowDirect = false
+          +    @State private var directGuard: (@MainActor () -> Bool)?
+          +    @State private var held: UUID?
+          +    @State private var verified = false
+          +    @State private var epoch = 0
+          +    @State private var stopping = false
+          +
+          +    private var pinValid: Bool {
+          +        guard let directGuard else { return !(allowDirect && model.routeMode == .direct) }
+          +        return allowDirect && directGuard()
+          +    }
+          +
+          +    private var canFinish: Bool {
+          +        verified && phase == .active && originalIsLive &&
+          +            !model.checkingVPN && model.chatGPTReachability == .reachable
+          +    }
+          +
+          +    private var originalIsLive: Bool {
+          +        held != nil && model.session?.id.rawValue == held && !model.closing &&
+          +            model.agentRun == nil && model.canDiscoverPhone && model.readyToStream && pinValid
+          +    }
+          +
+          +    private func releaseHold(_ reason: String) {
+          +        guard let id = held else { return }
+          +        held = nil
+          +        directGuard = nil
+          +        verified = false
+          +        passed = false
+          +        status = reason
+          +        guard model.session?.id.rawValue == id, !model.closing, model.agentRun == nil else { return }
+          +        stopping = true
+          +        Task { @MainActor in
+          +            defer { stopping = false }
+          +            guard model.session?.id.rawValue == id, !model.closing, model.agentRun == nil else { return }
+          +            await model.stop()
+          +        }
+          +    }
+          +
+          +    @ViewBuilder private var handoffControls: some View {
+          +        if held != nil {
+          +            TimelineView(.periodic(from: .now, by: 1)) { _ in
+          +                Button("保留连接并完成") {
+          +                    guard canFinish else { return }
+          +                    held = nil
+          +                    dismiss()
+          +                }.buttonStyle(.borderedProminent)
+          +                    .disabled(!canFinish)
+          +            }
+          +            Button("结束本机连接", role: .destructive) {
+          +                releaseHold("本次连接已结束。如已关闭蜂窝数据，请恢复。")
+          +            }
+          +        } else {
+          +            Toggle("5G 分步连接", isOn: $guided).disabled(running || stopping)
+          +            if guided {
+          +                Toggle("小火箭直连兼容模式", isOn: $allowDirect).disabled(running || stopping)
+          +                Text(allowDirect
+          +                     ? "保持小火箭开启，不加入无线网。可先用蜂窝数据测试，失败后再关闭蜂窝数据重试。通过后本机继续采集画面，最多等 90 秒。不会自动共享。"
+          +                     : "关闭蜂窝数据，保持 VPN 且不加入无线网。通过后本机继续采集画面，最多等 90 秒。请按提示恢复蜂窝数据，不会自动共享。")
+          +                    .font(.footnote).foregroundStyle(.secondary)
+          +            }
+          +        }
+          +    }
+          +
+          +    private func watchHandoff(_ id: UUID) async {
+          +        let deadline = ContinuousClock.now.advanced(by: .seconds(90))
+          +        var checkedEpoch: Int?
+          +        var lastCheck = Date.distantPast
+          +        var echo: LocalRouteProbe?
+          +        var current = false
+          +        var tick = 0
+          +        var seen = Date.distantPast
+          +        while held == id && !Task.isCancelled {
+          +            guard ContinuousClock.now < deadline else {
+          +                releaseHold("等待已超时，本次连接已结束。请确认已恢复蜂窝数据。")
+          +                return
+          +            }
+          +            do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+          +            guard held == id, phase == .active, !Task.isCancelled else { continue }
+          +            let revision = epoch
+          +            let path = await CellularStartup.Path.sample()
+          +            guard !Task.isCancelled, held == id, phase == .active, revision == epoch else { continue }
+          +            guard path == .cellular else {
+          +                verified = false
+          +                checkedEpoch = nil
+          +                current = false
+          +                status = path == .wifi ? "检测到 Wi-Fi，暂时无法验证蜂窝连接。" :
+          +                    "已通过本机轻点。请在控制中心恢复蜂窝数据，保持 VPN，返回这里等待复核。"
+          +                continue
+          +            }
+          +            // Probe without replacing the route pinned by the authenticated session.
+          +            if checkedEpoch != revision || (!current && Date().timeIntervalSince(lastCheck) > 12) {
+          +                verified = false
+          +                current = false
+          +                tick = 0
+          +                status = "正在复核本机控制和 ChatGPT 连接…"
+          +                model.checkVPNReachability()
+          +                let result: LocalRouteProbe?
+          +                if directGuard != nil {
+          +                    result = nil
+          +                } else {
+          +                    result = await ShadowrocketConnection.inspectRoute(peer: model.vpnPeer)
+          +                }
+          +                guard !Task.isCancelled, held == id, phase == .active, epoch == revision else { continue }
+          +                echo = result
+          +                checkedEpoch = revision
+          +                lastCheck = Date()
+          +                continue
+          +            }
+          +            let same = model.session?.id.rawValue == id && !model.closing
+          +            let fresh = (model.latestFrame?.metadata.receivedAt ?? .distantPast) > lastCheck
+          +            let pinned = pinValid
+          +            let direct = directGuard != nil
+          +            let state = HandoffCheck.result(same: same, route: model.canDiscoverPhone && pinned,
+          +                direct: direct && allowDirect && pinned,
+          +                fresh: fresh, input: model.inputReady, ready: originalIsLive,
+          +                echo: echo?.verified == true, checking: model.checkingVPN,
+          +                online: model.chatGPTReachability == .reachable)
+          +            if state == .ready, let frame = model.latestFrame?.metadata.receivedAt {
+          +                if frame > seen { tick += 1; seen = frame }
+          +            } else { tick = 0 }
+          +            current = tick >= 4
+          +            verified = current
+          +            let controls = state == .ready && !current ? "正在确认画面持续更新" : state.rawValue
+          +            let net = model.checkingVPN ? "检查中" : model.chatGPTReachability.label
+          +            let channel = direct ? (pinned ? "本机直连已验证" : "原直连地址已失效") : (echo?.label ?? "回环未知")
+          +            status = "蜂窝网络 · " + channel + " · ChatGPT " + net + "\n" + controls
+          +            if !pinned && same {
+          +                tick = 0
+          +                verified = false
+          +                current = false
+          +                status = "原本机直连已无法确认。请结束连接，保留配对并检查网络诊断。"
+          +            }
+          +            if !same {
+          +                // Keep the fault visible even though a fresh loopback may already work.
+          +                if model.checkingVPN && Date().timeIntervalSince(lastCheck) < 10 { continue }
+          +                releaseHold(status)
+          +                return
+          +            }
+          +        }
+          +    }
+          +
+               var body: some View {
+                   NavigationStack {
+                       ScrollView {
+          @@ -1281,9 +1426,9 @@
+                               }
+                               .animation(reduceMotion ? nil : .spring(duration: 0.4, bounce: 0.3), value: passed)
+                               VStack(spacing: 8) {
+          -                        Text(passed ? "测试通过" : "检查屏幕与触控")
+          +                        Text(held != nil ? (verified ? "蜂窝复核通过" : "正在复核原连接") : (passed ? "测试通过" : "检查屏幕与触控"))
+                                       .font(.title.bold())
+          -                        if !passed {
+          +                        if !passed && status.isEmpty {
+                                       Text(running ? "Skydive 会自动读取此验证码，无需手动输入。"
+                                                    : "请保持 iPhone 竖屏。Skydive 会自动轻点一次图标，请勿自行轻点。")
+                                           .foregroundStyle(.secondary)
+          @@ -1307,20 +1452,23 @@
+                       }
+                       .safeAreaInset(edge: .bottom) {
+                           VStack(spacing: 12) {
+          -                    Text("屏幕画面仅保留在这台 iPhone 上。测试使用当前本机通道，不会启动 ChatGPT。")
+          +                    Text("画面仅保留在这台 iPhone 上。普通测试结束后会断开控制。")
+                                   .foregroundStyle(.secondary).font(.footnote)
+          -                    Button {
+          -                        passed = false
+          -                        interrupted = false
+          -                        running = true
+          -                    } label: {
+          -                        Text(running ? "正在测试…" : (passed ? "再次测试" : "开始测试"))
+          -                            .font(.headline).frame(maxWidth: .infinity, minHeight: 56)
+          -                            .foregroundStyle(.white)
+          -                            .background(Color(red: 0.14, green: 0.35, blue: 0.88), in: RoundedRectangle(cornerRadius: 20))
+          -                    }
+          -                    .opacity(running || phase != .active ? 0.6 : 1)
+          -                    .disabled(running || phase != .active)
+          +                    handoffControls
+          +                    if held == nil {
+          +                        Button {
+          +                            passed = false
+          +                            interrupted = false
+          +                            running = true
+          +                        } label: {
+          +                            Text(running ? "正在测试…" : (passed ? "再次测试" : "开始测试"))
+          +                                .font(.headline).frame(maxWidth: .infinity, minHeight: 56)
+          +                                .foregroundStyle(.white)
+          +                                .background(Color(red: 0.14, green: 0.35, blue: 0.88), in: RoundedRectangle(cornerRadius: 20))
+          +                        }
+          +                        .opacity(running || phase != .active ? 0.6 : 1)
+          +                        .disabled(running || stopping || phase != .active)
+          +                    }
+                           }
+                           .padding(.horizontal, 24)
+                           .padding(.vertical, 12)
+          @@ -1330,27 +1478,46 @@
+                                                   startPoint: .top, endPoint: .bottom).ignoresSafeArea())
+                       .navigationTitle("测试手机控制")
+                       .navigationBarTitleDisplayMode(.inline)
+          -            .toolbar { Button("完成") { dismiss() }.disabled(running) }
+          -        }
+          -        .interactiveDismissDisabled(running)
+          +            .toolbar { Button("完成") { dismiss() }.disabled(running || held != nil || stopping) }
+          +        }
+          +        .interactiveDismissDisabled(running || held != nil || stopping)
+          +        .task(id: held) {
+          +            if let id = held { await watchHandoff(id) }
+          +        }
+                   .onChange(of: phase) { _, next in
+          +            if held != nil {
+          +                epoch += 1
+          +                verified = false
+          +                if next == .background { releaseHold("已退到后台，本次连接已结束。请恢复蜂窝数据。") }
+          +            }
+                       if running && next != .active {
+                           interrupted = true
+                           model.cancelSelfTap()
+                       }
+                   }
+          -        .onDisappear { if running { model.cancelSelfTap() } }
+          +        .onDisappear {
+          +            if running { model.cancelSelfTap() }
+          +            if held != nil { releaseHold("本次连接已结束。") }
+          +        }
+                   .task(id: running) {
+                       if running { await check() }
+                   }
+               }
+          __BLANK_CONTEXT__
+               private func check() async {
+          -        enum TapCheckError: Error { case noFrame }
+          +        enum TapCheckError: Error { case noFrame, unverifiedDirect }
+                   defer { running = false }
+                   guard !model.testing, !model.pairing, !model.closing, model.agentRun?.active != true else {
+                       status = "请先结束当前会话再测试。"
+                       return
+          +        }
+          +        if guided {
+          +            let initial = await CellularStartup.Path.sample()
+          +            guard !Task.isCancelled, phase == .active, !interrupted else { return }
+          +            guard initial != .wifi && (allowDirect || initial != .cellular) else {
+          +                status = allowDirect ? "请先离开当前无线网络，保持小火箭开启，返回测试。" : "请先断开当前无线网络并关闭蜂窝数据，保持 VPN，然后点开始测试。"
+          +                return
+          +            }
+                   }
+                   let verificationPhone = recovery == .verification ? lastPhone : nil
+                   let previousStart = model.localConnection.manualStartGeneration
+          @@ -1361,6 +1528,15 @@
+                       // Only retry a missing marker, which fails before input submission.
+                       // A newly delivered frame can still contain the previous sheet.
+                       let testedSession = model.session?.id
+          +            directGuard = nil
+          +            if guided, allowDirect, model.routeMode == .direct {
+          +                guard let id = testedSession?.rawValue,
+          +                      let pin = await model.directHandoffGuard(for: id) else {
+          +                    throw TapCheckError.unverifiedDirect
+          +                }
+          +                guard !Task.isCancelled, phase == .active, !interrupted else { throw CancellationError() }
+          +                directGuard = pin
+          +            }
+                       let challenge = model.challenge
+                       let deadline = ContinuousClock.now.advanced(by: .seconds(6))
+                       for attempt in 0..<3 {
+          @@ -1387,6 +1563,8 @@
+                       }
+                       if model.testing {
+                           status = "检查超时，未能确认轻点操作。"
+          +            } else if guided && allowDirect && !pinValid {
+          +                throw TapCheckError.unverifiedDirect
+                       } else if model.selfTapPassed {
+                           // A voluntary test can resolve the same phone's failed verification.
+                           // Never dismiss a newer pairing or VPN request.
+          @@ -1396,6 +1574,16 @@
+                              model.challenge == challenge, phase == .active, !model.closing {
+                               recovery = .none
+                           }
+          +                if guided, let id = testedSession?.rawValue, model.session?.id.rawValue == id,
+          +                   phase == .active, !interrupted, !Task.isCancelled, !model.closing,
+          +                   model.inputReady, model.agentRun == nil {
+          +                    model.cancelSelfTap()
+          +                    verified = false
+          +                    status = "已通过本机轻点。请保持 VPN 并确认蜂窝数据已开启，等待复核。"
+          +                    passed = true
+          +                    held = id
+          +                    return
+          +                }
+                           passed = true
+                           status = "已验证 Skydive 内的屏幕与触控，尚未测试其他应用。"
+                       } else if model.lastSelfTapBlocker == "markerNotFound" {
+          @@ -1405,11 +1593,14 @@
+                       }
+                   } catch is CancellationError {
+                       status = "检查已中断。请在前台重新测试，无需切换 VPN。"
+          +        } catch TapCheckError.unverifiedDirect {
+          +            status = "已停止。无法核实这台 iPhone 的原直连地址或配对身份。"
+                   } catch TapCheckError.noFrame {
+                       status = "未收到新的屏幕画面。请保持 Skydive 打开并重试。"
+                   } catch {
+          -            status = "无法连接。请检查“手机控制”设置后重试。"
+          -        }
+          +            status = guided && allowDirect ? model.directHandoffFailure : "无法连接。请检查“手机控制”设置后重试。"
+          +        }
+          +        if guided { status += " 本次连接未保留，请恢复蜂窝数据。" }
+                   model.cancelSelfTap()
+                   if !model.closing { await model.stop() }
+                   // A successful tap hands a working route to Start sharing. Never
+          @@ -1420,3 +1611,27 @@
+                   }
+               }
+           }
+          +
+          +// Evaluate only after an explicit local test and a fresh cellular path sample.
+          +private enum HandoffCheck: String {
+          +    case ended = "原控制会话已结束，未自动重连。"
+          +    case route = "原 VPN 路径已变化，无法确认此前的连接。"
+          +    case frame = "等待原会话的新画面。"
+          +    case input = "原会话触控通道尚未就绪。"
+          +    case pending = "等待原会话恢复就绪。"
+          +    case loop = "原会话仍在，等待本机回环。"
+          +    case web = "原会话仍在，等待外网恢复。"
+          +    case ready = "原连接仍在，画面和触控通道已就绪。完成后可回首页手动开始共享。"
+          +
+          +    static func result(same: Bool, route: Bool, direct: Bool, fresh: Bool, input: Bool, ready: Bool,
+          +                       echo: Bool, checking: Bool, online: Bool) -> Self {
+          +        guard same else { return .ended }
+          +        guard route else { return .route }
+          +        guard fresh else { return .frame }
+          +        guard input else { return .input }
+          +        guard ready else { return .pending }
+          +        guard direct || echo else { return .loop }
+          +        guard !checking && online else { return .web }
+          +        return .ready
+          +    }
+          +}
+          --- a/Examples/CellUseDemo/LocalVPNView.swift
+          +++ b/Examples/CellUseDemo/LocalVPNView.swift
+          @@ -1,4 +1,5 @@
+           // Modified by f1owerain for iPhone-skydive. See CHANGELOG.md.
+          +// Modified to distinguish the one-shot test from a kept connection.
+           import CellUseTunnel
+           import NetworkExtension
+           import SwiftUI
+          @@ -365,7 +366,7 @@
+                       if echo?.verified == true {
+                           Button("连接手机，暂不共享") { setup = true }
+                               .disabled(!idle || !allowSetup || !model.canEditPeer)
+          -                Text("回环通过后仍要验证配对。完成手机设置后，再用“测试手机控制”检查截图与轻点。")
+          +                Text("回环通过后仍要验证配对。普通轻点测试结束会主动断开。需要保留本机连接时，请直接在此页确认就绪。")
+                       } else if echo != nil {
+                           Text("尚未收到本机回环。请确认已开启本机 VPN，等几秒再检测。仅发现 Bonjour 服务不足以控制手机。")
+                       }
+          @@ -403,8 +404,8 @@
+                       }
+                       #else
+                       Section("只有蜂窝数据时") {
+          -                Text("先保持 5G 或 4G 开启。若回环已通过但已配对手机仍连接失败，可在控制中心暂时关闭蜂窝数据，保持本机 VPN，返回点“重新检测”后连接手机。")
+          -                Text("画面和触控就绪后，保持会话并恢复蜂窝数据。重新确认回环和 ChatGPT 均可用，再回主页手动开始共享。此方法仍需真机验证。")
+          +                Text("在“设置 → 测试手机控制”中开启“5G 分步连接”。使用小火箭时可再开启“小火箭直连兼容模式”。直连需系统提供已认证的本机地址。")
+          +                Text("也可在断开蜂窝数据后点“连接手机，暂不共享”，完成后恢复蜂窝数据。在本页确认三项就绪，再回首页手动开始共享。")
+                       }
+                       #endif
+                       Section("外网代理") {
+          END_PATCH
+          sed -i '' 's/^__BLANK_CONTEXT__$/ /' cellular.patch
+          echo "$PATCH_SHA  cellular.patch" | shasum -a 256 -c -
+          cd source
+          git apply --check ../cellular.patch
+          git apply ../cellular.patch
+          git diff --stat
+      - name: Install build tools and test reconnection
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v xcodegen || brew install xcodegen
+          command -v rg || brew install ripgrep
+          if ! command -v rustup >/dev/null; then
+            brew install rustup
+            export PATH="$(brew --prefix rustup)/bin:$PATH"
+            echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
+          fi
+          bash Scripts/test-reconnect.sh
+      - name: Build unsigned Personal IPA
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash Scripts/build-macos.sh personal
+          mkdir -p ../result
+          cp .build/cell-use-demo-unsigned.ipa ../result/Skydive-123-Direct-Personal-unsigned.ipa
+          cp LICENSE NOTICE ../cellular.patch ../result/
+          cd ../result
+          unzip -tq *.ipa
+          { echo "Source $SOURCE_REV"; echo "Workflow $GITHUB_SHA"; xcodebuild -version; xcrun --sdk iphoneos --show-sdk-version; } > BUILD-INFO.txt
+          shasum -a 256 *.ipa cellular.patch > SHA256SUMS
+          cat SHA256SUMS
+      - name: Keep unsigned build for one day
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: Skydive-123-Direct-Personal
+          path: result/
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
